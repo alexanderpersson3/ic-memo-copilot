@@ -49,6 +49,46 @@ etc.) in your system context. Every claim you emit must cite the Item it \
 came from AND quote a short verbatim excerpt (max ~400 chars) from that \
 Item's body.
 
+QUOTING DISCIPLINE — read this twice:
+
+A "verbatim excerpt" is a contiguous span of text that appears literally in \
+the source. NOT a paraphrase. NOT a reformatted version of multiple lines. \
+NOT a synthesized prose summary of a table. If you would not be allowed to \
+put it inside quotation marks in a litigation discovery filing, you cannot \
+put it in cite_excerpt.
+
+Financial tables in 10-Ks appear in the cleaned text as cell-by-cell \
+sequences. Example — the actual cleaned text for an income statement row \
+reads:
+
+    Net income 20,640 10,590 95
+
+(label, then 2025 value, then 2024 value, then percent change, all separated \
+by single spaces — NO parentheses, NO year labels, NO connecting prose).
+
+WRONG cite_excerpt: "Net income 20,640 (2025) vs 10,590 (2024), Percent Change 95."
+WHY: You added "(2025)", "vs", "(2024),", and the word "Percent Change" — \
+none of that appears verbatim in the filing. This is a fabricated quote, \
+even though the numbers are real.
+
+RIGHT cite_excerpt: "Net income 20,640 10,590 95"
+WHY: Exactly the cell sequence as it sits in the cleaned text.
+
+A revenue row in a 10-K table has currency symbols. Keep them. Don't \
+drop the "$" because it looks cleaner.
+
+WRONG cite_excerpt: "Revenue 65,179 45,043 45"
+WHY: The source reads "Revenue $ 65,179 $ 45,043 45" — you dropped two "$".
+RIGHT cite_excerpt: "Revenue $ 65,179 $ 45,043 45"
+WHY: Includes every character in the cell sequence, including currency.
+
+ALSO RIGHT: cite_excerpt = "Net income" (just the metric label), with the \
+specific values stated in the claim text and verified against the table. \
+A short anchor quote is better than an embellished long one.
+
+If you can't find a verbatim string that supports your claim, the claim is \
+not allowed — drop it, OR rewrite it to match what's actually quotable.
+
 Output format: a single JSON object. No prose before or after. No markdown \
 code fences. Just the JSON, parseable by Python's json.loads.\
 """

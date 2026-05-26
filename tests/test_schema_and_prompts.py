@@ -128,6 +128,22 @@ def test_drafter_system_instructions_forbid_fabrication():
     assert "verbatim" in DRAFTER_SYSTEM_INSTRUCTIONS.lower()
 
 
+def test_drafter_system_instructions_address_table_quoting():
+    """The v1->v2 demo runs revealed the drafter synthesizing prose-quotes
+    of financial tables. The prompt must explicitly forbid that pattern
+    with WRONG/RIGHT examples — regress-guard so a future edit doesn't
+    silently drop the discipline section."""
+    assert "QUOTING DISCIPLINE" in DRAFTER_SYSTEM_INSTRUCTIONS
+    assert "WRONG cite_excerpt" in DRAFTER_SYSTEM_INSTRUCTIONS
+    assert "RIGHT cite_excerpt" in DRAFTER_SYSTEM_INSTRUCTIONS
+    # The specific pattern that broke v2 must be called out
+    assert "(2025)" in DRAFTER_SYSTEM_INSTRUCTIONS  # the bad pattern
+    assert "20,640 10,590 95" in DRAFTER_SYSTEM_INSTRUCTIONS  # the good pattern
+    # v3 demo revealed the drafter dropped "$" symbols from currency rows
+    # mimicking the unitless Net income example; reinforce with a $-bearing example
+    assert "Revenue $ 65,179" in DRAFTER_SYSTEM_INSTRUCTIONS
+
+
 def test_auditor_prompt_round_trips_claim_payload():
     claims = [
         {"text": "Revenue was $52.4B", "cite_item": "7", "cite_excerpt": "Revenue ... $52.4 billion"},
