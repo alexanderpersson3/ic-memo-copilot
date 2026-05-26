@@ -1,0 +1,14 @@
+# Runtime deps for ic-memo-copilot. Pins are exact per PORTFOLIO_POLICY.md §4.
+# Bump deliberately; CI should fail closed if a transitive resolves loose.
+anthropic==0.55.0
+requests==2.32.3
+pydantic==2.10.4
+python-dotenv==1.0.1
+beautifulsoup4==4.12.3
+lxml==5.3.0
+pandas==2.2.3
+click==8.1.7
+
+# Dev / test
+pytest==8.3.4
+pytest-httpserver==1.1.0

@@ -1,0 +1,48 @@
+{
+  "cik": "59478",
+  "name": "ELI LILLY & Co",
+  "tickers": ["LLY"],
+  "exchanges": ["NYSE"],
+  "sic": "2834",
+  "sicDescription": "Pharmaceutical Preparations",
+  "filings": {
+    "recent": {
+      "accessionNumber": [
+        "0000059478-26-000013",
+        "0000059478-25-000067",
+        "0000059478-26-000005",
+        "0000059478-24-000065"
+      ],
+      "filingDate": [
+        "2026-02-12",
+        "2025-02-19",
+        "2026-01-15",
+        "2024-02-21"
+      ],
+      "reportDate": [
+        "2025-12-31",
+        "2024-12-31",
+        "2025-12-31",
+        "2023-12-31"
+      ],
+      "form": [
+        "10-K",
+        "10-K",
+        "8-K",
+        "10-K"
+      ],
+      "primaryDocument": [
+        "lly-20251231.htm",
+        "lly-20241231.htm",
+        "lly-8k.htm",
+        "lly-20231231.htm"
+      ],
+      "primaryDocDescription": [
+        "10-K",
+        "10-K",
+        "8-K",
+        "10-K"
+      ]
+    }
+  }
+}

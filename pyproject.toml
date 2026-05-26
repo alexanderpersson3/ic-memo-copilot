@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ic-memo-copilot"
+version = "0.1.0"
+description = "Citation-first investment memos from SEC filings and transcripts, with a human-in-the-loop claim-audit gate."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Alexander Persson" }]
+keywords = ["finance", "sec-edgar", "investment-memo", "llm", "anthropic", "claude"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dynamic = ["dependencies"]
+
+[project.scripts]
+ic-memo = "ic_memo_copilot.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/alexanderpersson/ic-memo-copilot"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: integration tests that hit real SEC EDGAR endpoints (skipped by default)",
+    "live_llm: tests that call the real Anthropic API (skipped by default; require ANTHROPIC_API_KEY)",
+]
+addopts = "-ra -q -m 'not slow and not live_llm'"
