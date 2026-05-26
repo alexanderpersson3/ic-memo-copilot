@@ -199,6 +199,26 @@ def test_excerpt_appears_fuzzy_partial_match():
     assert excerpt_appears_in(excerpt, source)
 
 
+def test_excerpt_appears_handles_table_row_quote_compaction():
+    """SEC HTML tables put each cell on its own line. After bs4 .get_text()
+    + whitespace normalization, the source reads '... Revenue $ 65,179 $
+    45,043 ...' (single space between currency and number). When the
+    drafter quotes that table row, it tends to join the dollar sign to its
+    number ('$65,179'). The strict space-normalized check misses this; a
+    compact-form (no-whitespace) fallback recovers it."""
+    source = "Item 7 results: Revenue $ 65,179 $ 45,043 45 Net income 20,640 10,590 95"
+    excerpt = "Revenue $65,179 $45,043 45"
+    assert excerpt_appears_in(excerpt, source)
+
+
+def test_excerpt_compact_fallback_still_rejects_fabrications():
+    """Compact-form fallback must not over-match: a quote that has no
+    overlap with the source still fails, even with spaces stripped."""
+    source = "Revenue grew 32% driven by Mounjaro and Zepbound."
+    excerpt = "Revenue collapsed by half"  # share NO meaningful run
+    assert not excerpt_appears_in(excerpt, source)
+
+
 def test_mechanical_check_flags_missing_item():
     memo = Memo(
         ticker="LLY", company_name="LLY", filing_form="10-K",
@@ -312,6 +332,37 @@ def test_auditor_raises_on_non_json_response():
     cc = _chat_client_returning("not json")
     auditor = Auditor(chat_client=cc)
     with pytest.raises(AuditorError, match="non-JSON"):
+        auditor.audit(_good_memo(), _chunks())
+
+
+def test_auditor_tolerates_plural_status_from_llm():
+    """LLMs drift on enum cosmetics; the audit boundary coerces them.
+    'facts' -> 'fact', 'unsupported' -> 'unknown', etc."""
+    llm_response = {"audits": [
+        {"claim_text": "Revenue grew 32% in 2025, driven by Mounjaro and Zepbound.",
+         "status": "facts", "reason": "matches"},   # plural drift
+        {"claim_text": "Patent expirations starting in 2028 are a material risk.",
+         "status": "UNSUPPORTED", "reason": "weak"},  # synonym + caps
+    ]}
+    cc = _chat_client_returning(json.dumps(llm_response))
+    auditor = Auditor(chat_client=cc)
+    audits = auditor.audit(_good_memo(), _chunks())
+    assert audits[0].status == "fact"
+    assert audits[1].status == "unknown"
+
+
+def test_auditor_raises_on_unrecognized_status():
+    """If the LLM emits something we can't even guess at, fail loudly so
+    the human catches it rather than silently dropping the verdict."""
+    llm_response = {"audits": [
+        {"claim_text": "Revenue grew 32% in 2025, driven by Mounjaro and Zepbound.",
+         "status": "totallymadeupstatus", "reason": ""},
+        {"claim_text": "Patent expirations starting in 2028 are a material risk.",
+         "status": "fact", "reason": ""},
+    ]}
+    cc = _chat_client_returning(json.dumps(llm_response))
+    auditor = Auditor(chat_client=cc)
+    with pytest.raises(Exception):  # pydantic ValidationError surfaces
         auditor.audit(_good_memo(), _chunks())
 
 

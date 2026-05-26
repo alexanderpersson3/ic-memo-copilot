@@ -54,23 +54,47 @@ def _normalize(s: str) -> str:
 def excerpt_appears_in(excerpt: str, source: str, min_run: int = FUZZY_MATCH_MIN_RUN) -> bool:
     """Fuzzy substring match.
 
-    Strict ``in`` is too brittle (whitespace, fancy quotes, em-dashes vary
-    between SEC HTML and what the LLM quotes). We normalize both sides and
-    accept a match if any contiguous ``min_run`` chars of the excerpt
-    appear in the source.
+    Two-pass strategy:
+
+    * Pass 1 — single-space normalization. Handles the common case where
+      both excerpt and source share normal prose spacing.
+    * Pass 2 — compact-form (strip ALL whitespace). Recovers the SEC-HTML
+      table-row case: the source's "$ 65,179" (each cell on its own line
+      pre-normalization) doesn't match the drafter's "$65,179" under Pass 1,
+      but the compact comparison "$65,179$45,043" sees both as identical.
+
+    Either pass succeeding is a match. False positives from Pass 2 are
+    unlikely because normal prose has 25-char runs that survive even
+    whitespace-stripping uniqueness (alphanumerics in finance text are
+    distinctive: drug names, fact figures, regulatory codes).
     """
     norm_excerpt = _normalize(excerpt)
     norm_source = _normalize(source)
     if not norm_excerpt:
         return False
+
+    # Pass 1: single-space normalized
     if norm_excerpt in norm_source:
         return True
-    if len(norm_excerpt) < min_run:
-        return norm_excerpt in norm_source
-    for i in range(0, len(norm_excerpt) - min_run + 1):
-        run = norm_excerpt[i : i + min_run]
-        if run in norm_source:
-            return True
+    if len(norm_excerpt) >= min_run:
+        for i in range(0, len(norm_excerpt) - min_run + 1):
+            if norm_excerpt[i : i + min_run] in norm_source:
+                return True
+    elif norm_excerpt in norm_source:  # already checked above; redundant guard
+        return True
+
+    # Pass 2: compact (no whitespace) — catches SEC table-row quoting
+    compact_excerpt = _WHITESPACE_RE.sub("", excerpt).lower()
+    compact_source = _WHITESPACE_RE.sub("", source).lower()
+    if not compact_excerpt:
+        return False
+    if compact_excerpt in compact_source:
+        return True
+    if len(compact_excerpt) >= min_run:
+        for i in range(0, len(compact_excerpt) - min_run + 1):
+            if compact_excerpt[i : i + min_run] in compact_source:
+                return True
+
     return False
 
 
@@ -119,6 +143,40 @@ def mechanical_check(memo: Memo, chunks: List[Chunk]) -> List[Optional[ClaimAudi
 def _strip_codefences(text: str) -> str:
     m = re.match(r"^\s*```(?:json)?\s*\n(.*)\n```\s*$", text, re.DOTALL)
     return m.group(1) if m else text.strip()
+
+
+# Canonical map for status coercion. Keys are the various forms LLMs emit;
+# values are the canonical Literal accepted by the ClaimAudit schema.
+_STATUS_CANONICAL: dict[str, str] = {
+    "fact": "fact",
+    "facts": "fact",
+    "factual": "fact",
+    "supported": "fact",
+    "inference": "inference",
+    "inferences": "inference",
+    "inferred": "inference",
+    "implied": "inference",
+    "implicit": "inference",
+    "unknown": "unknown",
+    "unknowns": "unknown",
+    "unsupported": "unknown",
+    "uncertain": "unknown",
+    "missing": "unknown",
+    "absent": "unknown",
+}
+
+
+def _coerce_audit_dict(d: dict) -> dict:
+    """Normalize one auditor verdict before pydantic validation.
+
+    LLMs occasionally drift on the enum cosmetics ("facts" vs "fact",
+    "unsupported" vs "unknown"). Coerce here so the schema can stay
+    strict downstream.
+    """
+    if "status" in d and isinstance(d["status"], str):
+        normalized = d["status"].strip().lower()
+        d["status"] = _STATUS_CANONICAL.get(normalized, normalized)
+    return d
 
 
 class Auditor:
@@ -193,7 +251,7 @@ class Auditor:
         if not isinstance(audits_raw, list):
             raise AuditorError(f"Auditor JSON missing 'audits' list (got keys: {list(payload_out)})")
 
-        return [ClaimAudit.model_validate(a) for a in audits_raw]
+        return [ClaimAudit.model_validate(_coerce_audit_dict(a)) for a in audits_raw]
 
 
 # ---------------------------------------------------------------------------
