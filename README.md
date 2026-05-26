@@ -208,6 +208,6 @@ pytest -m slow        # +4 integration tests on the cached LLY 10-K
 
 ---
 
-*Built to the standards in [`PORTFOLIO_POLICY.md`](../PORTFOLIO_POLICY.md):
-permissive code (MIT), public data first (SEC EDGAR, no key), every claim
-cited and mechanically verified, human-in-the-loop integrity gate.*
+*Engineering standards: permissive code (MIT), public data first (SEC
+EDGAR, no key), every claim cited and mechanically verified, human-in-the-loop
+integrity gate.*
