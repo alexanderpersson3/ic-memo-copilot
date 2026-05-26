@@ -261,3 +261,50 @@ class EdgarClient:
         if not filings:
             raise EdgarError(f"No filings of form {form!r} found for CIK {cik}")
         return filings[0]
+
+    # -- documents -------------------------------------------------------
+
+    def _document_cache_path(self, filing: "Filing") -> Optional[Path]:
+        """Where on disk a fetched primary document lives.
+
+        Returns None if no cache_dir is configured. Layout deliberately
+        prefixes with the dash-stripped accession so the same primary-doc
+        filename across multiple filings doesn't collide.
+        """
+        if self._cache_dir is None:
+            return None
+        nodash = filing.accession.replace("-", "")
+        return self._cache_dir / f"{nodash}_{filing.primary_document}"
+
+    def fetch_document(self, filing: "Filing") -> str:
+        """Fetch the filing's primary HTML document, caching it if possible.
+
+        In offline mode, reads from cache or raises ``EdgarError``. In
+        online mode, GETs the Archives URL, writes the body to cache
+        (best-effort), and returns it.
+        """
+        cache_path = self._document_cache_path(filing)
+
+        if self._offline:
+            if cache_path is None or not cache_path.exists():
+                raise EdgarError(
+                    f"Offline mode: no cached document at {cache_path}"
+                )
+            return cache_path.read_text()
+
+        url = filing.primary_document_url
+        resp = self._ensure_session().get(url, timeout=DEFAULT_TIMEOUT_S)
+        if resp.status_code != 200:
+            raise EdgarError(
+                f"EDGAR document endpoint returned HTTP {resp.status_code} for {url}"
+            )
+        body = resp.text
+
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(body)
+            except OSError as exc:
+                logger.warning("Failed to cache document for %s: %s", filing.accession, exc)
+
+        return body
