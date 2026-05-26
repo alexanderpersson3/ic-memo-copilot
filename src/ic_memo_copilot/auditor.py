@@ -5,22 +5,22 @@ Two stages:
 1. **Mechanical check** (no LLM): for each claim, fuzzy-verify that the
    ``cite_excerpt`` is actually present in the body of the cited Item.
    Hallucinated quotes get tagged ``unknown`` immediately and never reach
-   the LLM. Catches the most common drafter failure mode at zero cost.
-2. **Semantic check** (one batched LLM call): for the claims that survive
-   the mechanical check, ask the model whether each ``claim.text``
-   accurately reflects its ``cite_excerpt``. Uses the same cached chunks
-   the drafter saw, so the system prompt is a cache hit.
+   the LLM.
+2. **Semantic check** (one batched ChatClient.complete call): for the
+   claims that survive the mechanical check, ask the model whether each
+   ``claim.text`` accurately reflects its ``cite_excerpt``. Uses the same
+   cached chunks the drafter saw, so the prefix cache hits.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from typing import List, Optional
 
 from .chunking import Chunk
+from .llm import ChatClient
 from .prompts import (
     AUDITOR_SYSTEM_INSTRUCTIONS,
     build_auditor_user_prompt,
@@ -31,7 +31,6 @@ from .schema import AuditSummary, Claim, ClaimAudit, Memo
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_AUDITOR_MODEL = "claude-haiku-4-5-20251001"
 DEFAULT_MAX_TOKENS = 4000
 FUZZY_MATCH_MIN_RUN = 25  # consecutive chars required for a fuzzy match
 
@@ -58,8 +57,7 @@ def excerpt_appears_in(excerpt: str, source: str, min_run: int = FUZZY_MATCH_MIN
     Strict ``in`` is too brittle (whitespace, fancy quotes, em-dashes vary
     between SEC HTML and what the LLM quotes). We normalize both sides and
     accept a match if any contiguous ``min_run`` chars of the excerpt
-    appear in the source. LLMs that "approximately" quote tend to keep at
-    least one long verbatim run.
+    appear in the source.
     """
     norm_excerpt = _normalize(excerpt)
     norm_source = _normalize(source)
@@ -67,7 +65,6 @@ def excerpt_appears_in(excerpt: str, source: str, min_run: int = FUZZY_MATCH_MIN
         return False
     if norm_excerpt in norm_source:
         return True
-    # Fall back to a sliding window of length min_run
     if len(norm_excerpt) < min_run:
         return norm_excerpt in norm_source
     for i in range(0, len(norm_excerpt) - min_run + 1):
@@ -77,13 +74,16 @@ def excerpt_appears_in(excerpt: str, source: str, min_run: int = FUZZY_MATCH_MIN
     return False
 
 
+def _iter_claims(memo: Memo) -> List[Claim]:
+    return [c for section in memo.sections for c in section.claims]
+
+
 def mechanical_check(memo: Memo, chunks: List[Chunk]) -> List[Optional[ClaimAudit]]:
     """Return a list, one entry per claim in reading order.
 
     * ``ClaimAudit(status="unknown", ...)`` if the excerpt doesn't appear
-      in the cited Item — claim is rejected without an LLM call.
-    * ``None`` if the claim passed the mechanical check and needs semantic
-      review by the LLM.
+      in the cited Item.
+    * ``None`` if the claim passed the mechanical check and needs LLM review.
     """
     chunks_by_item = {c.item: c for c in chunks if c.item}
     out: List[Optional[ClaimAudit]] = []
@@ -107,12 +107,8 @@ def mechanical_check(memo: Memo, chunks: List[Chunk]) -> List[Optional[ClaimAudi
                 )
             )
             continue
-        out.append(None)  # passed mechanical; LLM check needed
+        out.append(None)
     return out
-
-
-def _iter_claims(memo: Memo) -> List[Claim]:
-    return [c for section in memo.sections for c in section.claims]
 
 
 # ---------------------------------------------------------------------------
@@ -126,10 +122,13 @@ def _strip_codefences(text: str) -> str:
 
 
 class Auditor:
-    def __init__(self, client, model: Optional[str] = None, max_tokens: int = DEFAULT_MAX_TOKENS):
-        self.client = client
-        self.model = model or os.environ.get("IC_MEMO_AUDITOR_MODEL", DEFAULT_AUDITOR_MODEL)
+    def __init__(self, chat_client: ChatClient, max_tokens: int = DEFAULT_MAX_TOKENS):
+        self.chat_client = chat_client
         self.max_tokens = max_tokens
+
+    @property
+    def model(self) -> str:
+        return self.chat_client.model
 
     def audit(self, memo: Memo, chunks: List[Chunk]) -> List[ClaimAudit]:
         claims = _iter_claims(memo)
@@ -137,7 +136,6 @@ class Auditor:
             return []
 
         pre = mechanical_check(memo, chunks)
-        # Claims that need an LLM verdict: indices where pre[i] is None
         pending_indices = [i for i, r in enumerate(pre) if r is None]
         pending_claims = [claims[i] for i in pending_indices]
 
@@ -149,10 +147,9 @@ class Auditor:
                     f"LLM returned {len(llm_audits)} audits for {len(pending_claims)} pending claims"
                 )
 
-        # Splice LLM verdicts back into the pre array, preserving claim order.
         out: List[ClaimAudit] = []
         llm_iter = iter(llm_audits)
-        for i, r in enumerate(pre):
+        for r in pre:
             out.append(r if r is not None else next(llm_iter))
         return out
 
@@ -161,39 +158,29 @@ class Auditor:
             {"text": c.text, "cite_item": c.cite_item, "cite_excerpt": c.cite_excerpt}
             for c in claims
         ]
-        system_blocks = [
-            {"type": "text", "text": AUDITOR_SYSTEM_INSTRUCTIONS},
-            {
-                "type": "text",
-                "text": "Filing context (one block per 10-K Item):\n\n"
-                + format_chunks_for_prompt(chunks),
-                # Cache hit if the drafter just saw the same chunks.
-                "cache_control": {"type": "ephemeral"},
-            },
-        ]
-        response = self.client.messages.create(
-            model=self.model,
+        cached_context = "Filing context (one block per 10-K Item):\n\n" + format_chunks_for_prompt(chunks)
+        user_prompt = build_auditor_user_prompt(payload)
+
+        response = self.chat_client.complete(
+            system_instructions=AUDITOR_SYSTEM_INSTRUCTIONS,
+            cached_context=cached_context,
+            user=user_prompt,
             max_tokens=self.max_tokens,
-            system=system_blocks,
-            messages=[{"role": "user", "content": build_auditor_user_prompt(payload)}],
+            json_mode=True,
         )
 
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            logger.info(
-                "auditor usage: input=%s cache_read=%s cache_write=%s output=%s",
-                getattr(usage, "input_tokens", "?"),
-                getattr(usage, "cache_read_input_tokens", "?"),
-                getattr(usage, "cache_creation_input_tokens", "?"),
-                getattr(usage, "output_tokens", "?"),
-            )
+        logger.info(
+            "auditor[%s]: input=%s cache_read=%s cache_write=%s output=%s",
+            response.model,
+            response.input_tokens,
+            response.cache_read_tokens,
+            response.cache_write_tokens,
+            response.output_tokens,
+        )
 
-        text_blocks = [b for b in response.content if getattr(b, "type", None) == "text"]
-        if not text_blocks:
-            raise AuditorError(
-                f"Auditor returned no text blocks (stop_reason={response.stop_reason})"
-            )
-        raw = _strip_codefences("".join(b.text for b in text_blocks))
+        if not response.text:
+            raise AuditorError(f"Auditor returned empty text (extras={response.extras})")
+        raw = _strip_codefences(response.text)
 
         try:
             payload_out = json.loads(raw)

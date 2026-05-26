@@ -1,21 +1,20 @@
 """LLM drafter — produces a structured Memo from a Filing + relevant chunks.
 
-The drafter is one API call: the chunks go in the system message (with
-``cache_control`` so the auditor can reuse the same context cheaply), the
-draft instructions go in the user message, and the model returns a single
-JSON object that maps onto :class:`~ic_memo_copilot.schema.Memo`.
+The drafter is one ChatClient.complete() call. The chunks ride as the
+``cached_context`` (Anthropic: ``cache_control: ephemeral``; DeepSeek:
+automatic prefix caching), so the auditor that runs next sees a cache hit.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from typing import List, Optional
 
 from .chunking import Chunk
 from .edgar import Filing
+from .llm import ChatClient
 from .prompts import (
     DEFAULT_MEMO_SECTIONS,
     DRAFTER_SYSTEM_INSTRUCTIONS,
@@ -27,7 +26,6 @@ from .schema import Memo
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_DRAFTER_MODEL = "claude-sonnet-4-6"
 DEFAULT_MAX_TOKENS = 8000
 
 
@@ -36,7 +34,7 @@ class DrafterError(RuntimeError):
 
 
 def _strip_codefences(text: str) -> str:
-    """Models sometimes wrap JSON in ```json fences despite being told not to."""
+    """Defensive: some models wrap JSON in ```json fences despite instructions."""
     fence = re.match(r"^\s*```(?:json)?\s*\n(.*)\n```\s*$", text, re.DOTALL)
     return fence.group(1) if fence else text.strip()
 
@@ -58,16 +56,15 @@ def _parse_memo_json(text: str) -> Memo:
 
 
 class Drafter:
-    """Wraps one Anthropic call into a typed Memo factory.
+    """Wraps one ChatClient.complete() into a typed Memo factory."""
 
-    Inject ``client`` for tests. ``model`` defaults to Sonnet 4.6; can be
-    overridden via the ``IC_MEMO_DRAFTER_MODEL`` env var.
-    """
-
-    def __init__(self, client, model: Optional[str] = None, max_tokens: int = DEFAULT_MAX_TOKENS):
-        self.client = client
-        self.model = model or os.environ.get("IC_MEMO_DRAFTER_MODEL", DEFAULT_DRAFTER_MODEL)
+    def __init__(self, chat_client: ChatClient, max_tokens: int = DEFAULT_MAX_TOKENS):
+        self.chat_client = chat_client
         self.max_tokens = max_tokens
+
+    @property
+    def model(self) -> str:
+        return self.chat_client.model
 
     def draft(
         self,
@@ -80,17 +77,7 @@ class Drafter:
         """Draft a memo for ``filing`` using only the provided ``chunks``."""
         sections = sections or DEFAULT_MEMO_SECTIONS
 
-        system_blocks = [
-            {"type": "text", "text": DRAFTER_SYSTEM_INSTRUCTIONS},
-            {
-                "type": "text",
-                # Chunks are large and reused by the auditor; cache them.
-                "text": "Filing context (one block per 10-K Item):\n\n"
-                + format_chunks_for_prompt(chunks),
-                "cache_control": {"type": "ephemeral"},
-            },
-        ]
-
+        cached_context = "Filing context (one block per 10-K Item):\n\n" + format_chunks_for_prompt(chunks)
         user_prompt = build_drafter_user_prompt(
             ticker=ticker,
             company_name=company_name,
@@ -100,29 +87,24 @@ class Drafter:
             sections=sections,
         )
 
-        response = self.client.messages.create(
-            model=self.model,
+        response = self.chat_client.complete(
+            system_instructions=DRAFTER_SYSTEM_INSTRUCTIONS,
+            cached_context=cached_context,
+            user=user_prompt,
             max_tokens=self.max_tokens,
-            system=system_blocks,
-            messages=[{"role": "user", "content": user_prompt}],
+            json_mode=True,
         )
 
-        # Log cache usage so we can verify the system block actually cached.
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            logger.info(
-                "drafter usage: input=%s cache_read=%s cache_write=%s output=%s",
-                getattr(usage, "input_tokens", "?"),
-                getattr(usage, "cache_read_input_tokens", "?"),
-                getattr(usage, "cache_creation_input_tokens", "?"),
-                getattr(usage, "output_tokens", "?"),
-            )
+        logger.info(
+            "drafter[%s]: input=%s cache_read=%s cache_write=%s output=%s",
+            response.model,
+            response.input_tokens,
+            response.cache_read_tokens,
+            response.cache_write_tokens,
+            response.output_tokens,
+        )
 
-        # Pull the text block out of the response and parse.
-        text_blocks = [b for b in response.content if getattr(b, "type", None) == "text"]
-        if not text_blocks:
-            raise DrafterError(
-                f"Drafter response contained no text blocks (stop_reason={response.stop_reason})"
-            )
-        full_text = "".join(b.text for b in text_blocks)
-        return _parse_memo_json(full_text)
+        if not response.text:
+            raise DrafterError(f"Drafter returned empty text (extras={response.extras})")
+
+        return _parse_memo_json(response.text)

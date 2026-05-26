@@ -1,17 +1,13 @@
 """Tests for the drafter and auditor — hermetic, no API calls.
 
-Strategy: build a Mock that mimics ``anthropic.Anthropic().messages.create``,
-return a canned response, and assert the drafter/auditor parse it correctly
-and pass the right shape into the API call.
-
-For live API tests, see ``test_live_pipeline.py`` (marked live_llm).
+Both classes now take a ``ChatClient`` (the provider abstraction). Tests
+inject a MagicMock whose ``.complete(...)`` returns a canned ChatResponse,
+so the same tests cover both providers without doubling test surface.
 """
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,6 +22,7 @@ from ic_memo_copilot.auditor import (
 from ic_memo_copilot.chunking import Chunk
 from ic_memo_copilot.drafter import Drafter, DrafterError, _parse_memo_json
 from ic_memo_copilot.edgar import Filing
+from ic_memo_copilot.llm import ChatResponse
 from ic_memo_copilot.schema import Claim, ClaimAudit, Memo, Section
 
 
@@ -68,13 +65,19 @@ def _chunks() -> list[Chunk]:
     ]
 
 
-def _mock_response_with_text(text: str, usage: dict | None = None) -> SimpleNamespace:
-    """Build a SimpleNamespace that quacks like an Anthropic message response."""
-    text_block = SimpleNamespace(type="text", text=text)
-    usage_obj = SimpleNamespace(**(usage or {"input_tokens": 100, "output_tokens": 200}))
-    return SimpleNamespace(
-        content=[text_block], usage=usage_obj, stop_reason="end_turn"
+def _chat_client_returning(text: str) -> MagicMock:
+    """Build a MagicMock that quacks like a ChatClient and returns ``text``."""
+    cc = MagicMock()
+    cc.model = "test-model"
+    cc.complete.return_value = ChatResponse(
+        text=text,
+        model="test-model",
+        input_tokens=100,
+        output_tokens=200,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
     )
+    return cc
 
 
 # ---------------------------------------------------------------------------
@@ -111,19 +114,14 @@ _VALID_MEMO_JSON = {
 
 
 def test_drafter_parses_valid_response_into_memo():
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(
-        json.dumps(_VALID_MEMO_JSON)
-    )
-
-    drafter = Drafter(client=client, model="claude-test")
+    cc = _chat_client_returning(json.dumps(_VALID_MEMO_JSON))
+    drafter = Drafter(chat_client=cc)
     memo = drafter.draft(
         filing=_filing(),
         company_name="Eli Lilly and Company",
         ticker="LLY",
         chunks=_chunks(),
     )
-
     assert memo.ticker == "LLY"
     assert len(memo.sections) == 1
     assert len(memo.sections[0].claims) == 2
@@ -132,9 +130,7 @@ def test_drafter_parses_valid_response_into_memo():
 
 def test_drafter_strips_codefences():
     fenced = "```json\n" + json.dumps(_VALID_MEMO_JSON) + "\n```"
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(fenced)
-    drafter = Drafter(client=client)
+    drafter = Drafter(chat_client=_chat_client_returning(fenced))
     memo = drafter.draft(
         filing=_filing(), company_name="LLY", ticker="LLY", chunks=_chunks()
     )
@@ -142,11 +138,7 @@ def test_drafter_strips_codefences():
 
 
 def test_drafter_raises_on_non_json():
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(
-        "Sorry, I can't help with that."
-    )
-    drafter = Drafter(client=client)
+    drafter = Drafter(chat_client=_chat_client_returning("Sorry, can't help."))
     with pytest.raises(DrafterError, match="non-JSON"):
         drafter.draft(
             filing=_filing(), company_name="LLY", ticker="LLY", chunks=_chunks()
@@ -154,40 +146,38 @@ def test_drafter_raises_on_non_json():
 
 
 def test_drafter_raises_on_invalid_schema():
-    invalid = json.dumps({"ticker": "LLY"})  # missing required fields
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(invalid)
-    drafter = Drafter(client=client)
+    cc = _chat_client_returning(json.dumps({"ticker": "LLY"}))  # missing required fields
+    drafter = Drafter(chat_client=cc)
     with pytest.raises(DrafterError, match="schema"):
         drafter.draft(
             filing=_filing(), company_name="LLY", ticker="LLY", chunks=_chunks()
         )
 
 
-def test_drafter_sends_cached_system_block():
-    """Verify the chunks block has cache_control set — caching is what makes
-    the auditor call cheap, so if this regresses the bill triples."""
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(
-        json.dumps(_VALID_MEMO_JSON)
-    )
-    drafter = Drafter(client=client)
+def test_drafter_passes_cached_context_to_chat_client():
+    """The chunks must arrive as cached_context — caching is what makes the
+    auditor call cheap. If this regresses, the bill triples."""
+    cc = _chat_client_returning(json.dumps(_VALID_MEMO_JSON))
+    drafter = Drafter(chat_client=cc)
     drafter.draft(
         filing=_filing(), company_name="LLY", ticker="LLY", chunks=_chunks()
     )
-    call_kwargs = client.messages.create.call_args.kwargs
-    system = call_kwargs["system"]
-    # First block is instructions (not cached); second block is chunks (cached)
-    assert len(system) == 2
-    assert "cache_control" in system[1]
-    assert system[1]["cache_control"] == {"type": "ephemeral"}
-    # And the chunk body actually made it in
-    assert "Item 7" in system[1]["text"]
-    assert "Mounjaro" in system[1]["text"]
+    call_kwargs = cc.complete.call_args.kwargs
+    assert "Item 7" in call_kwargs["cached_context"]
+    assert "Mounjaro" in call_kwargs["cached_context"]
+    assert call_kwargs["json_mode"] is True
+
+
+def test_drafter_raises_on_empty_text():
+    drafter = Drafter(chat_client=_chat_client_returning(""))
+    with pytest.raises(DrafterError, match="empty text"):
+        drafter.draft(
+            filing=_filing(), company_name="LLY", ticker="LLY", chunks=_chunks()
+        )
 
 
 # ---------------------------------------------------------------------------
-# Auditor mechanical check
+# Auditor mechanical check (unchanged — no LLM involved)
 # ---------------------------------------------------------------------------
 
 
@@ -204,9 +194,8 @@ def test_excerpt_appears_rejects_fabricated_quote():
 
 
 def test_excerpt_appears_fuzzy_partial_match():
-    """When the LLM slightly paraphrases, a long verbatim run should still match."""
     source = "Patent expirations beginning in 2028 could materially affect revenue."
-    excerpt = "Patent expirations beginning in 2028"  # 36 chars verbatim
+    excerpt = "Patent expirations beginning in 2028"
     assert excerpt_appears_in(excerpt, source)
 
 
@@ -248,11 +237,11 @@ def test_mechanical_check_passes_real_excerpt():
         ])],
     )
     results = mechanical_check(memo, _chunks())
-    assert results[0] is None  # passes mechanical, awaits LLM
+    assert results[0] is None
 
 
 # ---------------------------------------------------------------------------
-# Auditor (full path, mocked LLM)
+# Auditor (full path, mocked ChatClient)
 # ---------------------------------------------------------------------------
 
 
@@ -270,11 +259,12 @@ def test_auditor_short_circuits_on_fabricated_excerpts():
             Claim(text="B", cite_item="1A", cite_excerpt="Made up quote two"),
         ])],
     )
-    client = MagicMock()
-    auditor = Auditor(client=client)
+    cc = MagicMock()
+    cc.model = "test-model"
+    auditor = Auditor(chat_client=cc)
     audits = auditor.audit(bad_memo, _chunks())
     assert all(a.status == "unknown" for a in audits)
-    assert not client.messages.create.called
+    assert not cc.complete.called
 
 
 def test_auditor_calls_llm_only_for_claims_that_pass_mechanical_check():
@@ -282,51 +272,45 @@ def test_auditor_calls_llm_only_for_claims_that_pass_mechanical_check():
         {"claim_text": "Revenue grew 32% in 2025, driven by Mounjaro and Zepbound.",
          "status": "fact", "reason": "matches Item 7 verbatim"},
         {"claim_text": "Patent expirations starting in 2028 are a material risk.",
-         "status": "inference", "reason": "Item 1A says 'could materially affect'; claim asserts material risk"},
+         "status": "inference", "reason": "Item 1A says 'could materially affect'"},
     ]}
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(json.dumps(llm_response))
-    auditor = Auditor(client=client)
-
+    cc = _chat_client_returning(json.dumps(llm_response))
+    auditor = Auditor(chat_client=cc)
     audits = auditor.audit(_good_memo(), _chunks())
     assert len(audits) == 2
-    statuses = [a.status for a in audits]
-    assert "fact" in statuses
-    assert "inference" in statuses
-    assert client.messages.create.call_count == 1
+    assert {a.status for a in audits} == {"fact", "inference"}
+    assert cc.complete.call_count == 1
 
 
-def test_auditor_uses_cached_system_block():
+def test_auditor_passes_cached_context_to_chat_client():
     llm_response = {"audits": [
         {"claim_text": "Revenue grew 32% in 2025, driven by Mounjaro and Zepbound.",
          "status": "fact", "reason": ""},
         {"claim_text": "Patent expirations starting in 2028 are a material risk.",
          "status": "fact", "reason": ""},
     ]}
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(json.dumps(llm_response))
-    auditor = Auditor(client=client)
+    cc = _chat_client_returning(json.dumps(llm_response))
+    auditor = Auditor(chat_client=cc)
     auditor.audit(_good_memo(), _chunks())
-
-    system = client.messages.create.call_args.kwargs["system"]
-    assert system[1]["cache_control"] == {"type": "ephemeral"}
+    call_kwargs = cc.complete.call_args.kwargs
+    assert "Item 1A" in call_kwargs["cached_context"]
+    assert "Item 7" in call_kwargs["cached_context"]
+    assert call_kwargs["json_mode"] is True
 
 
 def test_auditor_raises_when_llm_returns_wrong_count():
     llm_response = {"audits": [
         {"claim_text": "Only one verdict.", "status": "fact", "reason": ""},
     ]}
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text(json.dumps(llm_response))
-    auditor = Auditor(client=client)
+    cc = _chat_client_returning(json.dumps(llm_response))
+    auditor = Auditor(chat_client=cc)
     with pytest.raises(AuditorError, match="returned 1 audits for 2"):
         auditor.audit(_good_memo(), _chunks())
 
 
 def test_auditor_raises_on_non_json_response():
-    client = MagicMock()
-    client.messages.create.return_value = _mock_response_with_text("not json")
-    auditor = Auditor(client=client)
+    cc = _chat_client_returning("not json")
+    auditor = Auditor(chat_client=cc)
     with pytest.raises(AuditorError, match="non-JSON"):
         auditor.audit(_good_memo(), _chunks())
 
